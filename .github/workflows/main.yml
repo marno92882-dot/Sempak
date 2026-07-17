@@ -1,0 +1,200 @@
+name: Biji
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 3600
+
+    steps:
+      - name: Configure Core RDP Settings
+        run: |
+          # Enable Remote Desktop and disable Network Level Authentication (if needed)
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "SecurityLayer" -Value 0 -Force
+          
+          # Remove any existing rule with the same name to avoid duplication
+          netsh advfirewall firewall delete rule name="RDP-RustDesk"
+          
+          # Allow RDP connections on port 3389
+          netsh advfirewall firewall add rule name="RDP-RustDesk" `
+            dir=in action=allow protocol=TCP localport=3389
+          
+          # (Optional) Restart the Remote Desktop service to ensure changes take effect
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User with Random Username
+        run: |
+          # Generate random 4-digit number
+          $randomNum = Get-Random -Minimum 1000 -Maximum 10000
+          $username = "Marno$randomNum"
+          
+          # Store username in environment variable
+          echo "RDP_USERNAME=$username" >> $env:GITHUB_ENV
+          
+          # Generate secure password
+          Add-Type -AssemblyName System.Security
+          $charSet = @{
+            Upper = [char[]](65..90)   # A-Z
+            Lower = [char[]](97..122)  # a-z
+            Number = [char[]](48..57)  # 0-9
+            Special = ([char[]](33..47) + [char[]](58..64) + [char[]](91..96) + [char[]](123..126))  # Special characters
+          }
+          
+          $rawPassword = @()
+          $rawPassword += $charSet.Upper | Get-Random -Count 4
+          $rawPassword += $charSet.Lower | Get-Random -Count 4
+          $rawPassword += $charSet.Number | Get-Random -Count 4
+          $rawPassword += $charSet.Special | Get-Random -Count 4
+          
+          $password = -join ($rawPassword | Sort-Object { Get-Random })
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          
+          # Create user with random username
+          New-LocalUser -Name $username -Password $securePass -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member $username
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username
+          
+          # Store credentials in environment variable
+          echo "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
+          
+          # Verify user creation
+          if (-not (Get-LocalUser -Name $username)) {
+            Write-Error "User creation failed"
+            exit 1
+          }
+
+      - name: Download and Install RustDesk
+        run: |
+          # Download RustDesk
+          $rustdeskUrl = "https://github.com/rustdesk/rustdesk/releases/download/1.2.6/rustdesk-1.2.6-x86_64.exe"
+          $installerPath = "$env:TEMP\rustdesk.exe"
+          
+          Write-Host "Downloading RustDesk..."
+          Invoke-WebRequest -Uri $rustdeskUrl -OutFile $installerPath
+          
+          # Install RustDesk silently
+          Write-Host "Installing RustDesk..."
+          Start-Process -FilePath $installerPath -ArgumentList "--silent-install" -Wait
+          
+          # Wait for installation to complete
+          Start-Sleep -Seconds 10
+          
+          # Set RustDesk password
+          $rustdeskPassword = "RustDesk2024Secure!"
+          & "$env:ProgramFiles\RustDesk\rustdesk.exe" --password $rustdeskPassword
+          
+          # Store RustDesk password
+          echo "RUSTDESK_PASSWORD=$rustdeskPassword" >> $env:GITHUB_ENV
+          
+          Write-Host "RustDesk installed successfully"
+
+      - name: Get RustDesk ID and Connection Info
+        run: |
+          # Wait for RustDesk service to fully start
+          Start-Sleep -Seconds 5
+          
+          # Get RustDesk ID
+          $rustdeskConfig = "$env:APPDATA\RustDesk\config\RustDesk.toml"
+          $rustdeskId = ""
+          
+          if (Test-Path $rustdeskConfig) {
+            $configContent = Get-Content $rustdeskConfig -Raw
+            if ($configContent -match 'id\s*=\s*"([^"]+)"') {
+              $rustdeskId = $matches[1]
+            }
+          }
+          
+          # If config file not found, try getting ID from RustDesk process
+          if (-not $rustdeskId) {
+            # Get ID from RustDesk using command line if available
+            $rustdeskExe = "$env:ProgramFiles\RustDesk\rustdesk.exe"
+            if (Test-Path $rustdeskExe) {
+              $output = & $rustdeskExe --get-id 2>&1
+              if ($output -match '\d{9,}') {
+                $rustdeskId = $matches[0]
+              }
+            }
+          }
+          
+          if (-not $rustdeskId) {
+            Write-Warning "Could not automatically retrieve RustDesk ID"
+            $rustdeskId = "Check RustDesk client manually"
+          }
+          
+          echo "RUSTDESK_ID=$rustdeskId" >> $env:GITHUB_ENV
+          
+          Write-Host "RustDesk ID: $rustdeskId"
+
+      - name: Configure Firewall for RustDesk
+        run: |
+          # Allow RustDesk ports through firewall
+          $rustdeskPorts = @(21115, 21116, 21117, 21118, 21119)
+          
+          foreach ($port in $rustdeskPorts) {
+            # Remove existing rules
+            netsh advfirewall firewall delete rule name="RustDesk-Port-$port"
+            
+            # Add new rules for both TCP and UDP
+            netsh advfirewall firewall add rule name="RustDesk-TCP-$port" `
+              dir=in action=allow protocol=TCP localport=$port
+            netsh advfirewall firewall add rule name="RustDesk-UDP-$port" `
+              dir=in action=allow protocol=UDP localport=$port
+          }
+          
+          Write-Host "Firewall configured for RustDesk"
+
+      - name: Verify RDP Accessibility
+        run: |
+          # Test local RDP connectivity
+          Write-Host "Testing local RDP connectivity..."
+          $testResult = Test-NetConnection -ComputerName localhost -Port 3389
+          
+          if (-not $testResult.TcpTestSucceeded) {
+            Write-Error "TCP connection to RDP port 3389 failed"
+            exit 1
+          }
+          
+          Write-Host "RDP connectivity successful!"
+
+      - name: Display Connection Information
+        run: |
+          Write-Host "========================================"
+          Write-Host "       CONNECTION INFORMATION"
+          Write-Host "========================================"
+          Write-Host ""
+          Write-Host "RUSTDESK CONNECTION:"
+          Write-Host "  RustDesk ID: $env:RUSTDESK_ID"
+          Write-Host "  RustDesk Password: $env:RUSTDESK_PASSWORD"
+          Write-Host ""
+          Write-Host "RDP DIRECT CONNECTION (via RustDesk network):"
+          Write-Host "  Username: $env:RDP_USERNAME"
+          Write-Host "  Password: $env:RDP_PASSWORD"
+          Write-Host "  RDP Port: 3389"
+          Write-Host ""
+          Write-Host "HOW TO CONNECT:"
+          Write-Host "  1. Install RustDesk client on your local machine"
+          Write-Host "  2. Enter the RustDesk ID shown above"
+          Write-Host "  3. Use the RustDesk password when prompted"
+          Write-Host "  4. Once connected via RustDesk, you can use RDP with the provided credentials"
+          Write-Host "========================================"
+
+      - name: Maintain Connection
+        run: |
+          Write-Host ""
+          Write-Host "Connection is active and will remain available"
+          Write-Host "Use the RustDesk ID and password above to connect"
+          Write-Host "Press Ctrl+C in the workflow to terminate"
+          Write-Host ""
+          
+          # Keep runner active indefinitely (or until manually cancelled)
+          while ($true) {
+            Write-Host "[$(Get-Date)] Connection Active - Use Ctrl+C in workflow to terminate"
+            Start-Sleep -Seconds 300
+          }
